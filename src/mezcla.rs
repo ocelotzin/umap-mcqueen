@@ -517,27 +517,44 @@ pub fn coexistencia(ta: &[u64], tb: &[u64], tramo: (u64, u64), tramos: usize) ->
     ha.iter().zip(&hb).map(|(a, b)| a.min(*b)).sum()
 }
 
-/// Junta (por componentes conexas) los subgrupos que no coexisten en el tiempo.
+/// Junta los subgrupos que no coexisten en el tiempo: las piezas sucesivas de
+/// una neurona que deriva.
+///
+/// Enlace completo: dos conjuntos se juntan sólo si **ningún** par entre ellos
+/// coexiste, empezando por los pares que menos coexisten. Con componentes
+/// conexas (unir todo par que no coexiste), un subgrupo pequeño y pasajero que
+/// no coexiste con nadie servía de puente y juntaba dos neuronas que sí
+/// coexisten: en la verdad de campo pasó en ~10 % de los grupos partidos, y en
+/// 40 de 53 pares eran neuronas distintas (ARI dentro del grupo 0.06 → 0.52).
 fn junta_por_tiempo(sub: Vec<usize>, tiempos: &[u64], tramo: (u64, u64), p: &ParamsSeparacion) -> Vec<usize> {
     let k = sub.iter().max().map_or(0, |&s| s + 1);
     let por: Vec<Vec<u64>> = (0..k).map(|c| sub.iter().zip(tiempos).filter(|(s, _)| **s == c).map(|(_, &t)| t).collect()).collect();
-    let mut padre: Vec<usize> = (0..k).collect();
-    fn raiz(p: &mut [usize], mut i: usize) -> usize {
-        while p[i] != i {
-            i = p[i];
-        }
-        i
-    }
+    let mut co = vec![vec![0.0; k]; k];
+    let mut pares = Vec::new();
     for a in 0..k {
         for b in a + 1..k {
-            if coexistencia(&por[a], &por[b], tramo, p.tramos) < p.coexistencia_minima {
-                let (ra, rb) = (raiz(&mut padre, a), raiz(&mut padre, b));
-                padre[rb] = ra;
+            let c = coexistencia(&por[a], &por[b], tramo, p.tramos);
+            co[a][b] = c;
+            co[b][a] = c;
+            if c < p.coexistencia_minima {
+                pares.push((c, a, b));
             }
         }
     }
-    let raices: Vec<usize> = sub.iter().map(|&s| raiz(&mut padre, s)).collect();
-    renumera(&raices)
+    pares.sort_by(|x, y| x.0.total_cmp(&y.0));
+    // conjunto[i]: a qué conjunto pertenece el subgrupo i
+    let mut conjunto: Vec<usize> = (0..k).collect();
+    for (_, a, b) in pares {
+        let (ca, cb) = (conjunto[a], conjunto[b]);
+        if ca == cb {
+            continue;
+        }
+        let coexisten = (0..k).any(|x| conjunto[x] == ca && (0..k).any(|y| conjunto[y] == cb && co[x][y] >= p.coexistencia_minima));
+        if !coexisten {
+            conjunto.iter_mut().filter(|c| **c == cb).for_each(|c| *c = ca);
+        }
+    }
+    renumera(&sub.iter().map(|&s| conjunto[s]).collect::<Vec<_>>())
 }
 
 #[cfg(test)]
@@ -618,6 +635,31 @@ mod tests {
             })
             .collect();
         assert_eq!(corre(&d), None);
+    }
+
+    #[test]
+    fn un_subgrupo_pasajero_no_junta_dos_neuronas_que_coexisten() {
+        // Subgrupo 0 y 1 disparan toda la sesión; el 2 sólo al final y no
+        // coexiste con ninguno. Por componentes conexas, 0–2 y 1–2 juntaban
+        // también a 0 con 1.
+        let mut sub = Vec::new();
+        let mut t = Vec::new();
+        for i in 0..1000u64 {
+            sub.push(0);
+            t.push(i);
+            sub.push(1);
+            t.push(i);
+        }
+        for i in 950..1000u64 {
+            for _ in 0..4 {
+                sub.push(2);
+                t.push(i);
+            }
+        }
+        let r = junta_por_tiempo(sub.clone(), &t, (0, 999), &ParamsSeparacion::default());
+        assert_ne!(r[0], r[1], "las dos neuronas que coexisten siguen separadas");
+        let tres = r[2000];
+        assert!(tres == r[0] || tres == r[1], "el pasajero se junta con una de ellas");
     }
 
     #[test]
