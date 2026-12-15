@@ -1,28 +1,252 @@
 # umap-mcqueen
 
-Reducción de dimensiones a tiempo real y *offline* por medio de UMAP e implementado en Rust para mayor eficiencia en recursos y tiempo.
+Clasificador de espigas (*spike sorter*) **en línea**, escrito en Rust. Entrena una vez una red neuronal que aproxima
+UMAP (**UMAP paramétrico**, con [`fast-umap`](https://crates.io/crates/fast-umap)) y con ella proyecta cada forma
+de onda nueva a un plano en tiempo constante. Sobre ese plano, cada espiga toma la etiqueta de sus vecinas recientes;
+las que quedan lejos de toda unidad se acumulan y, si forman un grupo denso, nacen como unidad nueva. Una auditoría
+periódica corrige uniones y separaciones y, dentro de cada grupo, una mezcla de gaussianas sobre las formas de onda
+separa neuronas que el plano solapa. Funciona como programa de terminal y como motor `engine='umap'` del Peeler de
+[tridesclous](https://github.com/tridesclous/tridesclous).
 
-----
+![Salida de la CLI para un lote: encaje coloreado, raster y formas de onda](img/graf-terminal.png)
 
-El algoritmo usado es ' fast-umap ', una implementación de UMAP en Rust que a parte de ser mucho más veloz, es paramétrica, por lo que rompe con la limitación usual de UMAP que es no poder aceptar nuevos datos en base a un encaje ya realizado.
+*Salida de la CLI para un lote: a la izquierda, el encaje 2D con una etiqueta por color (ruido en gris); a la derecha,
+el raster del lote y sus formas de onda con la media de cada etiqueta.*
 
-Después de ser reducidos de dimensionalidad, se usa un algoritmo de clustering usual.
-
-![gráfica de UMAP](img/graf-terminal.png)
-
-Su única funcionalidad actual es tomar un archivo ' .csv ' e iterar sobre sus datos sólo aplicando UMAP por lotes. Lo siguiente es TODO:
-
-- Realizar el clustering final.
-- Mostrar a color las clasificaciones.
-- Implementar la lectura a tiempo real de un *web socket*.
+La explicación completa (teoría de PCM, GMM, distancia de Mahalanobis y EROLSC, pseudocódigo, parámetros y
+resultados) está en el documento *umap-mcqueen: explicación del método y del programa*. Este README resume lo
+necesario para entender y usar el programa.
 
 -----
 
-## Características deseables
+## Qué es el *spike sorting*
 
-- Codigo mínimo.
-- Funcionalidades mínimas.
-- Adaptable a otros módulos.
+Un electrodo extracelular registra a la vez la actividad de varias neuronas cercanas. Cada potencial de acción aparece
+en la señal como una deflexión breve (1–2 ms), una **espiga**, cuya forma depende de la geometría de la neurona y de su
+distancia y orientación respecto al electrodo. El *spike sorting* asigna cada espiga detectada a la neurona que la
+produjo, bajo la hipótesis de que una misma neurona produce formas de onda parecidas entre sí y distintas de las de
+sus vecinas. La cadena clásica tiene cuatro pasos:
+
+1. **Filtrado** pasa banda (típicamente 300–6000 Hz), para quitar los potenciales de campo local.
+2. **Detección** por umbral, usualmente un múltiplo de una estimación robusta del ruido, σ̂ = mediana(|x|)/0.6745.
+3. **Extracción de rasgos**: cada espiga se recorta en una ventana de *d* muestras (≈ 30–90) y se reduce a pocas
+   dimensiones (PCA, ondículas, …).
+4. **Agrupamiento** en el espacio de rasgos; cada grupo es una **unidad**, idealmente una neurona.
+
+### Antecedentes
+
+Los primeros métodos usaban discriminadores de ventana y plantillas fijadas a mano. Lewicki (1998) planteó el problema
+como uno de modelos de mezcla: cada neurona es una componente con su plantilla y su covarianza de ruido. *Wave_clus*
+(Quiroga et al., 2004) combinó ondículas con agrupamiento superparamagnético, sin fijar de antemano el número de
+neuronas, y Wood y Black (2008) lo dejaron como una variable más con una mezcla de proceso de Dirichlet. Con las sondas
+de alta densidad llegaron los métodos por plantillas y GPU: Kilosort, MountainSort y, en Python, tridesclous y
+SpikeInterface, que unifica la ejecución y la comparación de todos ellos.
+
+**UMAP + HDBSCAN.** Una línea más reciente sustituye PCA por una reducción no lineal. [UMAP](https://arxiv.org/abs/1802.03426)
+construye un grafo difuso de *k* vecinos y busca un encaje de baja dimensión cuyo grafo se le parezca; abre los valles
+de densidad entre neuronas. HDBSCAN agrupa por densidad sin conocer el número de grupos y marca como ruido lo que no
+pertenece a ninguno. La combinación se volvió una receta frecuente, pero tiene dos limitaciones para trabajar en línea:
+
+- UMAP estándar es **transductivo**: el encaje existe solo para los puntos con que se ajustó, y proyectar uno nuevo
+  requiere optimizar de nuevo.
+- HDBSCAN es **por lotes**: reajustarlo en cada lote renumera los grupos y pierde la identidad de cada neurona.
+
+umap-mcqueen resuelve la primera con [UMAP paramétrico](https://arxiv.org/abs/2009.12981) (una red
+*f*<sub>θ</sub>: ℝ<sup>d</sup> → ℝ<sup>2</sup> entrenada con la pérdida de UMAP: proyectar una espiga es una sola
+pasada hacia delante) y la segunda con un agrupador en línea que usa HDBSCAN solo en momentos puntuales y conserva las
+identidades.
+
+### *Spike sorting* en línea
+
+En línea, la etiqueta de cada espiga se decide poco después de detectarla, sin conocer el resto del registro. Es lo
+que piden las interfaces cerebro–computadora, los experimentos de lazo cerrado y la supervisión durante la sesión. Las
+condiciones son: **latencia acotada** (seguir el ritmo de miles de espigas por segundo), **memoria acotada**, **una sola
+pasada**, **no estacionariedad** (las formas derivan, aparecen y se silencian neuronas) e **identidad estable** (la
+unidad 3 de este minuto es la misma neurona que la del minuto anterior).
+
+OSort (Rutishauser et al., 2006) compara cada espiga con los centros de las unidades y crea una nueva si ninguna está
+cerca; Calabrese y Paninski (2011) siguen la deriva con una mezcla de gaussianas y un filtro de Kalman; tridesclous
+ofrece un *OnlinePeeler* que resta plantillas de un catálogo obtenido fuera de línea. Todos deciden lo mismo para cada
+espiga nueva: *¿pertenece a una unidad conocida o es algo nuevo?* EROLSC (Ibrahim, Du y Keller, 2018) lo resuelve con
+PCM, mezclas de gaussianas y distancia de Mahalanobis; umap-mcqueen toma de él la idea central —detectar cambios a
+partir de los puntos atípicos— y la adapta al encaje de UMAP. EROLSC también está implementado y se puede elegir como
+agrupador (`--agrupador erolsc`).
+
+-----
+
+## Cómo funciona umap-mcqueen
+
+![Flujo de una espiga por umap-mcqueen](img/flujo.png)
+
+*Flujo de una espiga. En línea discontinua, lo que se fija una vez con el entrenamiento y viaja en el manifiesto del
+modelo.*
+
+1. **Entrenamiento.** Con las primeras `--train` formas de onda se entrena la red de UMAP. Se guardan los pesos
+   (`<base>.bin`) y un manifiesto (`<base>.json`) con la configuración, la semilla, la huella SHA-256 de los datos y
+   las dos referencias de normalización. Cargar un modelo es una carga **verificada**: falla si el manifiesto no
+   corresponde a los pesos o a la dimensión de entrada.
+2. **Normalización con referencia fija.** La entrada y el encaje se normalizan con referencias medidas una vez sobre el
+   entrenamiento, no por lote: el mismo punto cae siempre en la misma coordenada de [0, 1]², llegue en el lote que llegue.
+   La fracción de puntos que se sale de [0, 1] es una señal: si crece, el modelo ya no representa lo que llega.
+3. **Proyección.** Cada lote pasa por la red en la GPU (`fast-umap::transform`, backend `wgpu`/Vulkan).
+4. **Agrupamiento.** El agrupador (`src/agrupador.rs` y `src/mezcla.rs`) da una etiqueta por espiga (−1 = ruido).
+   Los ids de unidad nunca se reutilizan (`src/identidades.rs`).
+
+### El agrupador
+
+Trabaja en dos escalas de tiempo. **Cada espiga** se clasifica en cuanto llega:
+
+![Agrupador: clasificación de cada espiga](img/agrupador-espiga.png)
+
+- **Arranque.** Las primeras 200 espigas se agrupan con HDBSCAN; los grupos llenan la ventana, el ruido va al búfer y
+  se mide el `radio` (percentil 99 de la distancia media a las 10 vecinas).
+- **Voto k-NN.** Cada espiga busca sus 10 vecinas en una ventana de las últimas 10 000 espigas etiquetadas. Si la
+  distancia media pasa del `radio`, es ruido y va al búfer; si no, toma la etiqueta mayoritaria. Solo entra a la
+  ventana (y así propaga su etiqueta) si el voto es claro (≥ 0.7).
+- **Segundo nivel.** Si el grupo ganador tiene un modelo de mezcla, la espiga se asigna a la subunidad más probable de
+  una GMM sobre el PCA local de su forma de onda: así se separan neuronas que el plano solapa.
+
+**Al terminar cada lote** se hace el mantenimiento:
+
+![Agrupador: mantenimiento al terminar cada lote](img/agrupador-lote.png)
+
+- **Nacimientos.** Con ≥ 300 espigas en el búfer, HDBSCAN busca grupos densos; uno lejos de toda unidad
+  (mediana > 2 · `radio`) nace con id nuevo, uno pegado a una unidad es su borde y se descarta.
+- **Auditoría** (cada 2 000 espigas, en otro hilo). HDBSCAN sobre una muestra de la ventana propone uniones y
+  separaciones; por grupo se ajusta PCA local + GMM con BIC y un filtro temporal (dos subgrupos solo son neuronas
+  distintas si coexisten en el tiempo). Una propuesta se aplica solo si se repite en 3 auditorías seguidas, y se veta
+  una unión que la GMM separa.
+
+En términos de EROLSC, la ventana hace de modelo de los grupos, el `radio` de umbral y el búfer de lista de atípicos;
+los nacimientos son la promoción de regiones densas de atípicos. EROLSC literal (PCM + gaussianas con distancia de
+Mahalanobis sobre una ventana movible, `src/erolsc.rs`) está disponible con `--agrupador erolsc`.
+
+-----
+
+## Modo de uso
+
+Compilar (ver [Compilar desde un clon limpio](#compilar-desde-un-clon-limpio)) y correr la CLI sobre un CSV de formas
+de onda: una espiga por fila, una columna por muestra, sin cabecera.
+
+```bash
+# Entrenar con las primeras 2000 formas de onda, guardar el modelo y clasificar el resto por lotes de 200
+./target/release/umap-mcqueen Waveforms.csv --train 2000 --lote 200 --semilla 7 --modelo modelos/m7
+
+# Reutilizar un modelo ya entrenado (mismo sistema de coordenadas)
+./target/release/umap-mcqueen Otra_sesion.csv --modelo modelos/m7 --cargar
+
+# Exportar una etiqueta por espiga (−1 = ruido) y el encaje, en el orden del CSV
+./target/release/umap-mcqueen spikes.csv --train 2000 --etiquetas etiquetas.csv --encaje encaje.csv
+
+# Agrupar con EROLSC en vez de con la propagación por vecindad
+./target/release/umap-mcqueen spikes.csv --train 2000 --agrupador erolsc --ventana 2000
+
+# Probar sin datos: 5 grupos simulados (mezclas de t de Student)
+./target/release/umap-mcqueen --simular 5 --vectores-sim 20000
+```
+
+| Opción | Por defecto | Qué hace |
+|---|---|---|
+| `--train <n>` | 400 | formas de onda con que se entrena UMAP |
+| `--lote <n>` | 200 | tamaño de lote de proyección y agrupamiento |
+| `--semilla <n>` | 9999 | semilla del entrenamiento (misma semilla y datos ⇒ mismos pesos) |
+| `--modelo <ruta>` / `--cargar` | — | guarda el modelo en `<ruta>.bin` + `<ruta>.json` / lo carga en vez de entrenar |
+| `--etiquetas <ruta>` | — | una etiqueta por forma de onda, incluidas las de entrenamiento; la auditoría corre en el mismo hilo (reproducible) |
+| `--encaje <ruta>` | — | coordenadas normalizadas de cada forma de onda (requiere `--etiquetas`) |
+| `--dims <n>` | 2 | dimensiones del encaje; la gráfica del encaje solo se dibuja en 2D |
+| `--agrupador <knn\|erolsc>` | `knn` | propagación por vecindad (la misma de tridesclous) o EROLSC |
+| `--ventana <n>` | 2000 | ventana movible de EROLSC |
+| `--separacion-hdbscan` | — | separar en la auditoría con HDBSCAN sobre el encaje en vez de con la GMM |
+| `--simular <k>`, `--vectores-sim <n>`, `--semilla-sim <n>` | —, 20000, aleatoria | datos simulados en vez de un CSV |
+
+**Lo que se ve.** Por cada lote: una cabecera con el índice, el estado del agrupador y la fracción fuera de [0, 1]; la
+proporción de cada etiqueta en una barra de colores; el encaje 2D en braille, una etiqueta por color y el ruido en
+gris; el raster del lote y sus formas de onda con la media de cada etiqueta. Al final: el total de puntos, el raster de
+toda la sesión y una galería con la media y una muestra de las formas de onda de cada etiqueta. Con los dos
+agrupadores las gráficas son las mismas.
+
+**Por carpetas.** `scripts/etiqueta_carpeta.py` corre la CLI sobre todos los `spikes.csv` de una carpeta (en paralelo,
+con un modelo por archivo, uno común o uno ya entrenado) y con `--comparar` los evalúa contra `labels.csv`.
+
+**En tridesclous**, ver [El motor `engine='umap'`](#el-motor-engineumap-para-el-peeler-de-tridesclous).
+
+-----
+
+## Validación del rendimiento
+
+La calidad de la clasificación se mide contra una **verdad de campo**: registros híbridos, en los que se insertaron
+espigas de neuronas conocidas, y registros simulados.
+
+**Datos.** El registro híbrido de Janelia de la colección `HYBRID_JANELIA` de
+[SpikeForest](https://doi.org/10.7554/eLife.55167) (16 canales, 30 kHz, 74 unidades insertadas), en sesiones de 600 s
+y 1 200 s, convertido a canales sueltos con `scripts/hibrido_a_monocanal.py`: cada canal produce `spikes.csv` (90
+muestras, 3 ms), `labels.csv` (la neurona de cada espiga), `times.csv` y `unidades.csv`, con las unidades visibles en
+ese canal (SNR ≥ `--snr-min`). Por defecto cada unidad se realinea con su plantilla usando la etiqueta;
+`--alinear-pico` alinea cada espiga a su propio extremo, como un detector, y es la opción realista. Para datos
+simulados, ver [Datos simulados con MEArec](#datos-simulados-con-mearec).
+
+**Procedimiento.**
+
+```bash
+# 1. Híbrido → canales sueltos con verdad de campo
+python3 scripts/hibrido_a_monocanal.py hibrido.nwb --out data/monocanal
+
+# 2. Etiquetar cada canal (UMAP con sus primeras 2000 espigas, semilla 9999) y comparar con labels.csv
+python3 scripts/etiqueta_carpeta.py data/monocanal --train 2000 --paralelo 4 --comparar
+
+# 3. Solo comparar (ARI, ARI tolerante a divisiones, pureza, exactitud por neurona)
+python3 scripts/compara_etiquetas.py data/monocanal
+
+# 4. Barrer parámetros del agrupador SIN reentrenar UMAP: guardar el encaje una vez...
+for d in data/monocanal/canal_*; do
+  ./target/release/umap-mcqueen $d/spikes.csv --train 2000 --etiquetas $d/mcqueen_labels.csv --encaje $d/mcqueen_encaje.csv
+done
+#    ...y correr el agrupador sobre él, sin GPU y en segundos por canal
+cargo build --release --example sonda_en_linea
+./target/release/examples/sonda_en_linea data/monocanal/canal_0/mcqueen_encaje.csv \
+    data/monocanal/canal_0/spikes.csv salida.csv separar_tras=2 auditoria=2000
+```
+
+`examples/sonda_contra_referencia.rs` (y `scripts/compara_carpeta.py`, para una carpeta entera) compara la
+clasificación en línea con referencias *offline* (PCA + HDBSCAN de toda la sesión, HDBSCAN sobre el encaje) o con la
+verdad de un simulador, por tramos de la sesión. Las comparaciones de EROLSC están en
+[Reproducibilidad de los reportes](#reproducibilidad-de-los-reportes).
+
+**Métricas.**
+
+- **ARI** (*adjusted Rand index*): acuerdo entre la clasificación y la verdad, corregido por azar (1 = idénticas,
+  ≈ 0 = al azar); el ruido cuenta como una etiqueta más. Se reporta la mediana de los canales.
+- **ARI de la segunda mitad**: el mismo ARI sobre la segunda mitad de la sesión, el régimen estable (el segundo nivel
+  necesita varias auditorías para instalarse).
+- **Exactitud por neurona** (criterio de SpikeForest): con la unidad que más espigas comparte con la neurona,
+  aciertos / (espigas de la neurona + espigas de la unidad − aciertos). Una neurona está **recuperada** si su
+  exactitud es ≥ 0.8.
+- **Unidades frente a neuronas**: muchas más unidades que neuronas indica que el método parte de más; muchas menos,
+  que fusiona.
+- **Techo supervisado**: un *k*-NN (*k* = 15) entrenado con las etiquetas verdaderas, con validación cruzada en 5
+  bloques contiguos en el tiempo; indica cuánto se puede recuperar como máximo de cada representación.
+
+**Resultados actuales** (configuración por defecto, mediana de 16 canales):
+
+| | 600 s (66 neuronas) | 1 200 s (67 neuronas) |
+|---|---|---|
+| Unidades | 64 | 78 |
+| ARI de toda la sesión | 0.49 | 0.53 |
+| **ARI de la segunda mitad** | **0.60** | **0.63** |
+| Neuronas recuperadas (exactitud ≥ 0.8) | 15 | 16 |
+| Techo supervisado (*k*-NN) | 0.67 | 0.71 |
+
+El techo sobre el encaje 2D (0.66) es casi igual al de las formas de onda completas (0.67): UMAP conserva casi toda la
+información útil, y lo que falta está en el agrupador. Pendiente: evaluar las variantes alineadas sin etiquetas
+(`--alinear-pico`).
+
+**Pruebas automáticas.**
+
+```bash
+cargo test --release                                  # núcleo, agrupador, EROLSC y semilla (semilla.rs usa la GPU)
+cargo test --release --test agrupador                 # solo el agrupador, sin GPU
+pytest python/tdc_umap/tests                          # motor de tridesclous, con un clasificador falso
+```
 
 -----
 
@@ -32,9 +256,23 @@ Su única funcionalidad actual es tomar un archivo ' .csv ' e iterar sobre sus d
 umap-mcqueen/
 ├── Cargo.toml            # el núcleo (biblioteca `umap_mcqueen` + la CLI `umap-mcqueen`) y el workspace
 ├── Cargo.lock            # uno solo, para los dos crates
-├── src/lib.rs            # modelo (manifiesto + carga verificada), normaliza, spikesim, configuracion()
-├── src/main.rs           # la CLI: entrena o carga un modelo, proyecta por lotes, agrupa (propagación de etiquetas por vecindad, o EROLSC con --agrupador erolsc) y grafica
-├── tests/semilla.rs      # la prueba de la semilla
+├── src/
+│   ├── lib.rs            # la biblioteca umap_mcqueen; configuracion() de UMAP
+│   ├── main.rs           # la CLI: entrena o carga, proyecta por lotes, agrupa y grafica
+│   ├── modelo.rs         # guardado y carga verificada (pesos + manifiesto)
+│   ├── normaliza.rs      # normalización de entrada y del encaje con referencia fija
+│   ├── agrupador.rs      # clasificación en línea: voto k-NN, nacimientos, auditoría
+│   ├── mezcla.rs         # segundo nivel: PCA local + GMM + BIC + filtro temporal
+│   ├── erolsc.rs         # EROLSC con ventana movible (--agrupador erolsc)
+│   ├── identidades.rs    # ids estables de unidades entre lotes
+│   ├── calidad.rs        # calidad sin verdad de campo (ISI, aislamiento, L-ratio…)
+│   ├── vista.rs          # encaje, raster y formas de onda en la terminal
+│   └── spikesim.rs       # simulador de espigas
+├── tests/                # semilla.rs (GPU) y agrupador.rs (sin GPU)
+├── examples/             # sondas de diagnóstico (sonda_en_linea, sonda_contra_referencia, sonda_de_erolsc…)
+├── scripts/              # etiquetar carpetas, comparar con verdad de campo, híbridos, MEArec
+├── analisis/             # informes en R Markdown (comparaciones de EROLSC)
+├── img/                  # imágenes de este README
 ├── tdc_umap/             # el puente a tridesclous: crate `tdc-umap` (pyo3) = módulo de Python `tdc_umap._core`
 ├── pyproject.toml        # el paquete de Python `tdc_umap`, construido por maturin
 └── python/tdc_umap/      # el motor `engine='umap'` para el Peeler de tridesclous, sus herramientas y sus pruebas
@@ -57,9 +295,7 @@ cargo test --release       # las pruebas de normaliza.rs, modelo.rs e identidade
 ./target/release/umap-mcqueen Waveforms.csv --train 2000 --lote 200 --semilla 7 --modelo modelos/m7
 ```
 
-La CLI agrupa por defecto con la propagación de etiquetas por vecindad (`src/agrupador.rs`, la misma que usa el motor
-de tridesclous). Con `--agrupador erolsc` agrupa con EROLSC con ventana movible (`src/erolsc.rs`; `--ventana <n>`,
-2000 por defecto); las gráficas de la terminal son las mismas con los dos.
+Las opciones de la CLI están en [Modo de uso](#modo-de-uso).
 
 Y el paquete de Python, con el motor para tridesclous:
 
