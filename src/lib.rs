@@ -11,6 +11,8 @@ pub mod agrupador;
 pub mod mezcla;
 /// Calidad de unidades sin verdad de campo: refractario, aislamiento, presencia.
 pub mod calidad;
+/// EROLSC con ventana movible: el agrupador alternativo de la CLI (`--agrupador erolsc`).
+pub mod erolsc;
 pub mod identidades;
 pub mod modelo;
 /// Normalización con referencia fija, de la entrada y del encaje.

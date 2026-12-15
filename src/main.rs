@@ -13,8 +13,10 @@ use std::collections::BTreeMap;
 //Lo que se muestra de las etiquetas: proporciones, encaje coloreado y raster
 mod vista;
 
-//Para clustering
+//Para clustering: el agrupador de propagación por vecindad (por defecto) o
+//EROLSC con ventana movible (`--agrupador erolsc`).
 use umap_mcqueen::agrupador::Agrupador;
+use umap_mcqueen::erolsc::{self, Erolsc};
 
 //El núcleo es la biblioteca `umap_mcqueen` (src/lib.rs): el guardado y la carga
 //verificada del modelo, la normalización con referencia fija, el simulador de
@@ -74,6 +76,8 @@ struct Opciones {
     encaje: Option<String>, // CSV donde escribir las coordenadas de cada forma de onda
     separacion_hdbscan: bool, // separar con HDBSCAN sobre el encaje (lo de antes)
     dims: Option<usize>, // dimensiones del encaje (None: 2, o las del modelo con --cargar)
+    erolsc: bool, // agrupar con EROLSC en vez de con la propagación por vecindad
+    ventana: Option<usize>, // ventana movible de EROLSC (None: erolsc::VENTANA)
 }
 
 const USO: &str = "\
@@ -107,6 +111,14 @@ uso: umap-mcqueen <Waveforms.csv> [opciones]
   --separacion-hdbscan      la auditoría separa unidades con HDBSCAN sobre el encaje,
                             como antes, en vez de con la mezcla de gaussianas sobre
                             las formas de onda de cada unidad (ver src/mezcla.rs)
+  --agrupador <knn|erolsc>  con qué se agrupa el encaje: knn (por defecto) es la
+                            propagación de etiquetas por vecindad de src/agrupador.rs,
+                            la misma que usa tdc_umap; erolsc es EROLSC con ventana
+                            movible (src/erolsc.rs). Las gráficas son las mismas
+  --ventana <n>             ventana movible de EROLSC (por defecto 2000; sólo con
+                            --agrupador erolsc). Mientras se llena, las espigas salen
+                            como ruido en las gráficas; en --etiquetas se escribe la
+                            etiqueta que les da la inicialización
 ";
 
 //Argumentos de ejecución, regresa una variable tipo opciones y comprueba que
@@ -128,6 +140,8 @@ fn opciones() -> Result<Opciones, Box<dyn Error>> {
         encaje: None,
         separacion_hdbscan: false,
         dims: None,
+        erolsc: false,
+        ventana: None,
     };
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -143,6 +157,14 @@ fn opciones() -> Result<Opciones, Box<dyn Error>> {
             "--encaje" => o.encaje = Some(args.next().ok_or("--encaje necesita una ruta")?),
             "--separacion-hdbscan" => o.separacion_hdbscan = true,
             "--dims" => o.dims = Some(args.next().ok_or("--dims necesita un número natural")?.parse()?),
+            "--agrupador" => {
+                o.erolsc = match args.next().ok_or("--agrupador necesita knn o erolsc")?.as_str() {
+                    "knn" => false,
+                    "erolsc" => true,
+                    otro => return Err(format!("--agrupador: «{otro}» no es knn ni erolsc").into()),
+                }
+            }
+            "--ventana" => o.ventana = Some(args.next().ok_or("--ventana necesita un número")?.parse()?),
             "-h" | "--help" => {
                 print!("{USO}");
                 std::process::exit(0);
@@ -163,6 +185,12 @@ fn opciones() -> Result<Opciones, Box<dyn Error>> {
     if o.dims.is_some_and(|d| d < 1) {
         return Err("--dims necesita al menos 1 dimensión".into());
     }
+    if !o.erolsc && o.ventana.is_some() {
+        return Err("--ventana sólo tiene sentido con --agrupador erolsc".into());
+    }
+    if o.erolsc && o.separacion_hdbscan {
+        return Err("--separacion-hdbscan es del agrupador knn; EROLSC no tiene auditoría".into());
+    }
     Ok(o)
 }
 
@@ -179,6 +207,75 @@ fn fila_de(registro: &csv::StringRecord) -> Result<Vec<f64>, Box<dyn Error>> {
         .collect::<Result<Vec<f64>, _>>()?)
 }
 
+//Los dos agrupadores que puede usar la CLI, con lo que la vista necesita de ellos.
+enum Etiquetador {
+    Knn(Agrupador),
+    Erolsc(Erolsc),
+}
+
+impl Etiquetador {
+    /// Una etiqueta por punto del lote. En EROLSC, las espigas que llegan
+    /// mientras se llena la ventana inicial salen `erolsc::SIN_CLASIFICAR`.
+    fn etiqueta(&mut self, puntos: &[Vec<f64>], formas: &[Vec<f64>]) -> Result<Vec<i64>, String> {
+        match self {
+            Etiquetador::Knn(a) => {
+                let p: Vec<Vec<f32>> = puntos.iter().map(|f| f.iter().map(|&v| v as f32).collect()).collect();
+                //La forma de onda cruda de cada espiga: la auditoría separa unidades con
+                //una mezcla de gaussianas sobre ellas (ver src/mezcla.rs).
+                let f: Vec<Vec<f32>> = formas.iter().map(|f| f.iter().map(|&v| v as f32).collect()).collect();
+                a.etiqueta_con_formas(&p, Some(&f))
+            }
+            Etiquetador::Erolsc(e) => e.actualiza_lote(puntos),
+        }
+    }
+
+    /// El resumen de una línea de cada lote.
+    fn estado(&self) -> String {
+        match self {
+            Etiquetador::Knn(a) => format!(
+                "{} unidades ({} ajustes, {:.0}% fuera desde el último)",
+                a.n_unidades(), a.n_ajustes(), 100.0 * a.fraccion_fuera()
+            ),
+            Etiquetador::Erolsc(e) if e.inicializado() => format!(
+                "EROLSC: {} grupos ({} activos en la ventana), {} anomalías en la ventana",
+                e.n_grupos(), e.n_activos(), e.n_anomalias()
+            ),
+            Etiquetador::Erolsc(e) => format!(
+                "EROLSC: llenando la ventana ({}/{})", e.n_ventana(), e.params().ventana
+            ),
+        }
+    }
+
+    /// El resumen del final de la sesión.
+    fn resumen(&self) -> String {
+        match self {
+            Etiquetador::Knn(a) => format!(
+                "unidades vivas al final: {} · ids emitidos: {}", a.n_unidades(), a.n_ids_emitidos()
+            ),
+            Etiquetador::Erolsc(e) => format!(
+                "grupos de EROLSC: {} ({} activos en la ventana al final)", e.n_grupos(), e.n_activos()
+            ),
+        }
+    }
+
+    /// Con EROLSC, rellena en `todas` (las etiquetas de la sesión, en orden) las
+    /// `SIN_CLASIFICAR` de las espigas que siguen en la ventana con la etiqueta que
+    /// les dio la inicialización. Con knn no hace nada.
+    fn rellena(&self, todas: &mut [i64]) {
+        let Etiquetador::Erolsc(e) = self else { return };
+        if !e.inicializado() {
+            return;
+        }
+        let base = todas.len().saturating_sub(e.n_ventana());
+        for (k, (_, etq)) in e.ventana().enumerate() {
+            if let Some(t) = todas.get_mut(base + k) {
+                if *t == erolsc::SIN_CLASIFICAR {
+                    *t = etq;
+                }
+            }
+        }
+    }
+}
 
 // Procesa los errores en el loop principal para facilitar su lectura
 // revisar si esta práctica es común y eficiente
@@ -218,14 +315,22 @@ fn main_err() -> Result<(), Box<dyn Error>> {
     //Al escribir etiquetas, la auditoría corre en este hilo: al leer un archivo las
     //espigas llegan más rápido que una auditoría en segundo plano, y así el
     //resultado no depende de la velocidad de la máquina.
-    let mut params = umap_mcqueen::agrupador::ParamsAgrupador {
-        auditoria_asincrona: opts.etiquetas.is_none(),
-        ..Default::default()
+    let mut etiquetador = if opts.erolsc {
+        //EROLSC: se inicializa con los primeros `ventana` puntos del encaje y luego
+        //sus gaussianas se estiman siempre sobre los últimos `ventana` puntos.
+        let ventana = opts.ventana.unwrap_or(erolsc::VENTANA);
+        println!("Agrupador: EROLSC con ventana movible de {ventana} puntos");
+        Etiquetador::Erolsc(Erolsc::new(erolsc::Parametros { ventana, ..Default::default() })?)
+    } else {
+        let mut params = umap_mcqueen::agrupador::ParamsAgrupador {
+            auditoria_asincrona: opts.etiquetas.is_none(),
+            ..Default::default()
+        };
+        if opts.separacion_hdbscan {
+            params.separacion = None;
+        }
+        Etiquetador::Knn(Agrupador::new(params)?)
     };
-    if opts.separacion_hdbscan {
-        params.separacion = None;
-    }
-    let mut etiquetador = Agrupador::new(params)?;
     //Etiqueta de cada forma de onda, en orden (sólo con --etiquetas).
     let mut todas_las_etiquetas: Vec<i64> = Vec::new();
     //Formas de onda por etiqueta en toda la sesión.
@@ -339,8 +444,8 @@ fn main_err() -> Result<(), Box<dyn Error>> {
         println!("Dimensión reducida del encaje primario: {} × {}", encaje.len(), encaje[0].len());
 
         //La referencia de normalización se mide UNA VEZ, aquí, sobre el encaje de
-        //entrenamiento. Antes se medía por lote, y eso movía el suelo bajo DenStream
-        //más que su propio epsilon (ver `normaliza.rs`).
+        //entrenamiento. Antes se medía por lote, y eso movía el suelo bajo el
+        //agrupador más que su propio umbral (ver `normaliza.rs`).
         let norm = Normalizador::ajusta(encaje).ok_or(
             "no se pudo medir la referencia de normalización sobre el encaje de \
              entrenamiento (¿vacío, o todos los valores iguales?)",
@@ -361,7 +466,7 @@ fn main_err() -> Result<(), Box<dyn Error>> {
 
     let mut total_puntos: Vec<Vec<f32>> = Vec::new();
     //Procesa un lote: encaje, normalización, agrupador y gráfica.
-    let procesa_lote = |lote: &[Vec<f64>], i: usize, etq: &mut Agrupador, total: &mut Vec<Vec<f32>>,
+    let procesa_lote = |lote: &[Vec<f64>], i: usize, etq: &mut Etiquetador, total: &mut Vec<Vec<f32>>,
                         conteo_total: &mut BTreeMap<i64, usize>,
                         historial: &mut Vec<BTreeMap<i64, usize>>,
                         resumen_formas: &mut vista::ResumenFormas| {
@@ -385,10 +490,7 @@ fn main_err() -> Result<(), Box<dyn Error>> {
             .collect();
 
         //Una etiqueta por forma de onda (ETIQUETA_RUIDO = -1 si no tiene unidad).
-        //La forma de onda cruda de cada espiga: la auditoría separa unidades con
-        //una mezcla de gaussianas sobre ellas (ver src/mezcla.rs).
-        let formas: Vec<Vec<f32>> = lote.iter().map(|f| f.iter().map(|&v| v as f32).collect()).collect();
-        let etiquetas = match etq.etiqueta_con_formas(&puntos_f32, Some(&formas)) {
+        let etiquetas = match etq.etiqueta(&embedding_normalizado, lote) {
             Ok(e) => e,
             Err(e) => {
                 eprintln!("El agrupador rechazó el lote {i}: {e}");
@@ -396,8 +498,14 @@ fn main_err() -> Result<(), Box<dyn Error>> {
                 return vec![umap_mcqueen::agrupador::ETIQUETA_RUIDO; lote.len()];
             }
         };
+        //Lo que se dibuja: las espigas que EROLSC aún no clasifica, como ruido. Lo
+        //que se devuelve conserva SIN_CLASIFICAR, para rellenarlo en --etiquetas.
+        let vistas: Vec<i64> = etiquetas
+            .iter()
+            .map(|&e| if e == erolsc::SIN_CLASIFICAR { umap_mcqueen::agrupador::ETIQUETA_RUIDO } else { e })
+            .collect();
         let mut conteo_lote: BTreeMap<i64, usize> = BTreeMap::new();
-        for &e in &etiquetas {
+        for &e in &vistas {
             *conteo_lote.entry(e).or_default() += 1;
             *conteo_total.entry(e).or_default() += 1;
         }
@@ -405,28 +513,28 @@ fn main_err() -> Result<(), Box<dyn Error>> {
         //Con referencia fija, salirse de [0,1] deja de ser imposible y pasa a ser
         //una señal: si crece, el modelo ya no representa lo que llega.
         println!(
-            "--- Lote en índice {}: {} unidades ({} ajustes, {:.0}% fuera desde el último) · {} etiquetas en el lote · {:.1}% fuera de [0,1] ---",
-            i, etq.n_unidades(), etq.n_ajustes(), 100.0 * etq.fraccion_fuera(), vista::n_etiquetas(&conteo_lote), 100.0 * fuera
+            "--- Lote en índice {}: {} · {} etiquetas en el lote · {:.1}% fuera de [0,1] ---",
+            i, etq.estado(), vista::n_etiquetas(&conteo_lote), 100.0 * fuera
         );
         println!("{}", vista::proporciones_en_linea(&conteo_lote));
         historial.push(conteo_lote);
-        resumen_formas.agrega(lote, &etiquetas);
+        resumen_formas.agrega(lote, &vistas);
 
         total.extend(puntos_f32);
 
         //El raster del lote (un color por etiqueta) y, debajo, las formas de onda
         //crudas del lote en sus colores. `i` es el índice de la última forma de onda del lote.
-        let primera = (i + 1).saturating_sub(etiquetas.len());
-        let mut derecha = vista::raster_lote(&etiquetas, primera, ANCHO_RASTER, FILAS_RASTER);
+        let primera = (i + 1).saturating_sub(vistas.len());
+        let mut derecha = vista::raster_lote(&vistas, primera, ANCHO_RASTER, FILAS_RASTER);
         derecha.push(String::new());
-        derecha.extend(vista::formas_de_onda(lote, &etiquetas, ANCHO_FORMAS_PX, ALTO_FORMAS_PX));
+        derecha.extend(vista::formas_de_onda(lote, &vistas, ANCHO_FORMAS_PX, ALTO_FORMAS_PX));
         if dibuja_encaje {
             //En 2D, a la izquierda, el encaje con los mismos colores.
             let puntos: Vec<(f32, f32)> = embedding_normalizado
                 .iter()
                 .map(|fila| (fila[0] as f32, fila[1] as f32))
                 .collect();
-            let encaje = vista::encaje_coloreado(&puntos, &etiquetas, ANCHO_ENCAJE_PX, ALTO_ENCAJE_PX);
+            let encaje = vista::encaje_coloreado(&puntos, &vistas, ANCHO_ENCAJE_PX, ALTO_ENCAJE_PX);
             println!("--- Embedding, raster y formas de onda en el índice {} ---", i);
             print!("{}", vista::lado_a_lado(&encaje, &derecha, 3));
         } else {
@@ -447,6 +555,7 @@ fn main_err() -> Result<(), Box<dyn Error>> {
             let i = (k * opts.batch_size + trozo.len()).saturating_sub(1);
             let e = procesa_lote(trozo, i, &mut etiquetador, &mut total_puntos, &mut conteo_total, &mut historial, &mut resumen_formas);
             todas_las_etiquetas.extend(e);
+            etiquetador.rellena(&mut todas_las_etiquetas);
         }
     }
 
@@ -459,6 +568,7 @@ fn main_err() -> Result<(), Box<dyn Error>> {
         if buffer_crudo.len() == opts.batch_size {
             let e = procesa_lote(&buffer_crudo, i, &mut etiquetador, &mut total_puntos, &mut conteo_total, &mut historial, &mut resumen_formas);
             todas_las_etiquetas.extend(e);
+            etiquetador.rellena(&mut todas_las_etiquetas);
             buffer_crudo.clear();
         }
     }
@@ -471,6 +581,7 @@ fn main_err() -> Result<(), Box<dyn Error>> {
             if buffer_crudo.len() == opts.batch_size {
                 let e = procesa_lote(&buffer_crudo, i, &mut etiquetador, &mut total_puntos, &mut conteo_total, &mut historial, &mut resumen_formas);
                 todas_las_etiquetas.extend(e);
+                etiquetador.rellena(&mut todas_las_etiquetas);
                 buffer_crudo.clear();
             }
         }
@@ -482,11 +593,15 @@ fn main_err() -> Result<(), Box<dyn Error>> {
         println!("--- Último lote, incompleto: {} formas ---", buffer_crudo.len());
         let e = procesa_lote(&buffer_crudo, ultimo, &mut etiquetador, &mut total_puntos, &mut conteo_total, &mut historial, &mut resumen_formas);
         todas_las_etiquetas.extend(e);
+        etiquetador.rellena(&mut todas_las_etiquetas);
     }
 
     if let Some(ruta) = &opts.etiquetas {
         let mut texto = String::with_capacity(todas_las_etiquetas.len() * 3);
-        for e in &todas_las_etiquetas {
+        //Una espiga que salió de la ventana de EROLSC antes de que éste se
+        //inicializara (archivo más corto que la ventana) queda como ruido.
+        for &e in &todas_las_etiquetas {
+            let e = if e == erolsc::SIN_CLASIFICAR { umap_mcqueen::agrupador::ETIQUETA_RUIDO } else { e };
             texto.push_str(&e.to_string());
             texto.push('\n');
         }
@@ -507,8 +622,8 @@ fn main_err() -> Result<(), Box<dyn Error>> {
 
     println!("\nTotal de puntos procesados: {}", total_puntos.len());
     println!(
-        "Etiquetas en la sesión: {} · unidades vivas al final: {} · ids emitidos: {}\n",
-        vista::n_etiquetas(&conteo_total), etiquetador.n_unidades(), etiquetador.n_ids_emitidos()
+        "Etiquetas en la sesión: {} · {}\n",
+        vista::n_etiquetas(&conteo_total), etiquetador.resumen()
     );
     vista::imprime_proporciones(&conteo_total);
     println!();
